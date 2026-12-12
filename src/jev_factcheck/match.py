@@ -269,16 +269,22 @@ def _cuts_number(original: str, s: int, e: int) -> bool:
         if before.isdigit() or (before in ".," and s > 1 and original[s - 2].isdigit()):
             return True
         # "1 |500": one to three digits, a space, then exactly three digits
-        if before in _GROUP_SPACES and re.match(r"\d{3}(?!\d)", original[s : s + 4]):
-            if re.search(r"(?<!\d)\d{1,3}$", original[max(0, s - 5) : s - 1]):
-                return True
+        if (
+            before in _GROUP_SPACES
+            and re.match(r"\d{3}(?!\d)", original[s : s + 4])
+            and re.search(r"(?<!\d)\d{1,3}$", original[max(0, s - 5) : s - 1])
+        ):
+            return True
     if e < n and original[e - 1].isdigit():
         after = original[e]
         if after.isdigit() or (after in ".," and e + 1 < n and original[e + 1].isdigit()):
             return True
-        if after in _GROUP_SPACES and re.match(r"\d{3}(?!\d)", original[e + 1 : e + 5]):
-            if re.search(r"(?<!\d)\d{1,3}$", original[max(0, e - 4) : e]):
-                return True
+        if (
+            after in _GROUP_SPACES
+            and re.match(r"\d{3}(?!\d)", original[e + 1 : e + 5])
+            and re.search(r"(?<!\d)\d{1,3}$", original[max(0, e - 4) : e])
+        ):
+            return True
     return False
 
 

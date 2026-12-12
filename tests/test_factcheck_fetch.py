@@ -322,8 +322,6 @@ def test_total_deadline_covers_the_body():
     def transport(target, ip, timeout):
         return Scripted(200, {"content-type": "text/plain"}, [b"x"] * 100, clock=now)
 
-    f = Fetcher(
-        transport=transport, resolver=lambda h, p: ["93.184.216.34"], per_host_delay=0, clock=lambda: now[0]
-    )
+    f = Fetcher(transport=transport, resolver=lambda h, p: ["93.184.216.34"], per_host_delay=0, clock=lambda: now[0])
     r = f.fetch("http://example.org/slow")
     assert r.status == "timeout" and now[0] < 40
