@@ -114,6 +114,11 @@ class Normalised:
     ends: tuple[int, ...]
 
 
+def _extends(ch: str) -> bool:
+    """A character that NFKC/NFC may join to the one before it: combining marks, Hangul vowels and finals."""
+    return bool(unicodedata.combining(ch)) or "\u1160" <= ch <= "\u11ff" or ch in "\uff9e\uff9f"
+
+
 @functools.lru_cache(maxsize=8)  # many claims cite the same page; normalising 2 MB is the slow part
 def normalise(original: str, skip_markers: bool = False) -> Normalised:
     """`skip_markers` also removes reference markers like [9] (used for the source only, as a fallback)."""
@@ -130,9 +135,11 @@ def normalise(original: str, skip_markers: bool = False) -> Normalised:
                 i = mk.end()
                 continue
         run = run_re.match(original, i)
-        if run:  # fast path: most of a page is plain ASCII, handled in bulk
-            j = run.end()
-            out.extend(run.group().lower())
+        j = run.end() if run else i
+        if run and j < n and _extends(original[j]):
+            j -= 1  # the last character belongs to a combining sequence
+        if j > i:  # fast path: most of a page is plain ASCII, handled in bulk
+            out.extend(original[i:j].lower())
             starts.extend(range(i, j))
             ends.extend(range(i + 1, j + 1))
             i = j
@@ -153,18 +160,21 @@ def normalise(original: str, skip_markers: bool = False) -> Normalised:
                 if k < n and original[k].islower():
                     i = k
                     continue
-        piece = unicodedata.normalize("NFKC", ch)
+        k = i + 1
+        while k < n and _extends(original[k]):
+            k += 1
+        piece = unicodedata.normalize("NFKC", original[i:k])  # as one unit, so NFD text matches NFC
         piece = piece.translate(_DASHES).translate(_QUOTES).casefold()
         for p in piece:
             if p.isspace():
                 if out and out[-1] == " ":
-                    ends[-1] = i + 1
+                    ends[-1] = k
                     continue
                 p = " "
             out.append(p)
             starts.append(i)
-            ends.append(i + 1)
-        i += 1
+            ends.append(k)
+        i = k
     return Normalised("".join(out), tuple(starts), tuple(ends))
 
 
@@ -248,15 +258,33 @@ def _strip_wrapping_quotes(q: str) -> str:
     return q
 
 
+_GROUP_SPACES = " \u00a0\u2009\u202f"  # thousands separators: "1 500 000"
+
+
 def _cuts_number(original: str, s: int, e: int) -> bool:
-    """The match starts or ends inside a number ("grew 15" matching "grew 150")."""
-    if s > 0 and original[s].isdigit() and original[s - 1].isdigit():
-        return True
-    return (
-        e < len(original)
-        and original[e - 1].isdigit()
-        and (original[e].isdigit() or (original[e] in ".," and e + 1 < len(original) and original[e + 1].isdigit()))
-    )
+    """The match starts or ends inside a number ("grew 15" matching "grew 150", "500" matching "1,500")."""
+    n = len(original)
+    if s > 0 and original[s].isdigit():
+        before = original[s - 1]
+        if before.isdigit() or (before in ".," and s > 1 and original[s - 2].isdigit()):
+            return True
+        # "1 |500": one to three digits, a space, then exactly three digits
+        if before in _GROUP_SPACES and re.match(r"\d{3}(?!\d)", original[s : s + 4]):
+            if re.search(r"(?<!\d)\d{1,3}$", original[max(0, s - 5) : s - 1]):
+                return True
+    if e < n and original[e - 1].isdigit():
+        after = original[e]
+        if after.isdigit() or (after in ".," and e + 1 < n and original[e + 1].isdigit()):
+            return True
+        if after in _GROUP_SPACES and re.match(r"\d{3}(?!\d)", original[e + 1 : e + 5]):
+            if re.search(r"(?<!\d)\d{1,3}$", original[max(0, e - 4) : e]):
+                return True
+    return False
+
+
+def _whole(original: str, spans: list[tuple[int, int]]) -> tuple[int, int]:
+    """The first occurrence that does not cut a number; the first one when they all do."""
+    return next((x for x in spans if not _cuts_number(original, *x)), spans[0])
 
 
 _BEFORE = re.compile(r"[\w'’-]+")
@@ -307,9 +335,8 @@ def _match_quote(original: str, quote: str) -> MatchResult:
     # 1. Verbatim.
     hits = _find_all(original, q)
     if hits:
-        return MatchResult(
-            "exact", hits[0], hits[0] + len(q), [(hits[0], hits[0] + len(q))], len(hits), 1.0, flags=flags
-        )
+        start, end = _whole(original, [(h, h + len(q)) for h in hits])
+        return MatchResult("exact", start, end, [(start, end)], len(hits), 1.0, flags=flags)
 
     norm = normalise(original)
     nq = normalise(q).text.strip()
@@ -318,7 +345,7 @@ def _match_quote(original: str, quote: str) -> MatchResult:
     if nq:
         hits = _find_all(norm.text, nq)
         if hits:
-            s, e = _span(norm, hits[0], hits[0] + len(nq))
+            s, e = _whole(original, [_span(norm, h, h + len(nq)) for h in hits])
             return MatchResult("normalised", s, e, [(s, e)], len(hits), 1.0, flags=flags)
 
     # 2b. Same, ignoring reference markers in the source ("tall,[9] about" for the quoted "tall, about").
@@ -326,7 +353,7 @@ def _match_quote(original: str, quote: str) -> MatchResult:
         nm = normalise(original, True)
         hits = _find_all(nm.text, nq)
         if hits:
-            s, e = _span(nm, hits[0], hits[0] + len(nq))
+            s, e = _whole(original, [_span(nm, h, h + len(nq)) for h in hits])
             return MatchResult(
                 "normalised", s, e, [(s, e)], len(hits), 1.0, flags=flags + ["reference_markers_ignored"]
             )

@@ -6,6 +6,12 @@ change behaviour; they are listed here.
 
 ## [Unreleased]
 
+### Fixed
+- Non-ASCII paths and queries (also in redirect targets) are percent-encoded instead of raising.
+- The fetch timeout now also covers a body that arrives slowly.
+- A quote that starts or ends inside "1,500", "3.15" or "1 500 000" is reported as altered.
+- NFD page text matches an NFC quote and the reverse.
+
 ## [0.1.0] - unreleased
 
 First public version. Cut from the jev-toolkit monorepo and then reviewed.

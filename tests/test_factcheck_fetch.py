@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from jev_factcheck import fetch as fetch_module
 from jev_factcheck.fetch import Fetcher, FixtureFetcher
 from jev_factcheck.htmltext import extract_text
 from jev_factcheck.netguard import BlockedURL, is_public_ip, parse_target, resolve_public
@@ -258,3 +259,71 @@ def test_fixture_fetcher(tmp_path):
     assert f.fetch("https://x.test/pw").status == "http_error"
     assert f.fetch("https://x.test/esc").status == "blocked"
     assert f.fetch("https://other.test/").status == "network_error"
+
+
+def test_non_ascii_path_and_query_are_percent_encoded(monkeypatch):
+    sent = []
+
+    class Sock:
+        def sendall(self, data):
+            sent.append(bytes(data))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(fetch_module._PinnedHTTP, "connect", lambda self: setattr(self, "sock", Sock()))
+    monkeypatch.setattr(fetch_module._PinnedHTTP, "getresponse", lambda self: FakeHttpResponse())
+    target = parse_target("http://example.org/ström%20a?q=å&x=1")
+    fetch_module._request(target, "93.184.216.34", 1.0, system_store=False)
+    assert sent[0].startswith(b"GET /str%C3%B6m%20a?q=%C3%A5&x=1 HTTP/1.1")
+
+
+class FakeHttpResponse:
+    status = 200
+
+    def getheaders(self):
+        return []
+
+
+class Scripted:
+    def __init__(self, status, headers, chunks=(), clock=None):
+        self.status, self.headers, self.chunks, self.clock = status, headers, list(chunks), clock
+
+    def read(self, n):
+        if self.clock is not None:
+            self.clock[0] += 8  # each chunk arrives slowly
+        return self.chunks.pop(0) if self.chunks else b""
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize(
+    "location,path",
+    [("/str\u00c3\u00b6m", "/ström"), ("/str\u00f6m", "/str%F6m")],  # raw UTF-8 and raw Latin-1 header bytes
+)
+def test_redirect_location_bytes(location, path):
+    seen = []
+
+    def transport(target, ip, timeout):
+        seen.append(target.path)
+        if len(seen) == 1:
+            return Scripted(302, {"location": location})
+        return Scripted(200, {"content-type": "text/plain"}, [b"some text here"])
+
+    f = Fetcher(transport=transport, resolver=lambda h, p: ["93.184.216.34"], per_host_delay=0)
+    assert f.fetch("http://example.org/a").ok
+    assert seen[1] == path
+
+
+def test_total_deadline_covers_the_body():
+    now = [0.0]
+
+    def transport(target, ip, timeout):
+        return Scripted(200, {"content-type": "text/plain"}, [b"x"] * 100, clock=now)
+
+    f = Fetcher(
+        transport=transport, resolver=lambda h, p: ["93.184.216.34"], per_host_delay=0, clock=lambda: now[0]
+    )
+    r = f.fetch("http://example.org/slow")
+    assert r.status == "timeout" and now[0] < 40

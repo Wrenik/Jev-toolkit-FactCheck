@@ -1,5 +1,7 @@
 """Quote matching: exact, normalised, elided, near, altered, stitched, not found. Offsets map to the original."""
 
+import unicodedata
+
 import pytest
 
 from jev_factcheck.match import match_quote, normalise
@@ -135,3 +137,37 @@ def test_schema_ok_and_bounds():
     ):
         with pytest.raises(SchemaError):
             parse_claims(bad)
+
+
+@pytest.mark.parametrize(
+    "page,quote",
+    [
+        ("The hall seats 1,500 people during the summer.", "500 people during the summer"),
+        ("Prices rose 3.15 percent over the whole year.", "15 percent over the whole year"),
+        ("The grant was 1 500 000 kronor in total.", "500 000 kronor in total"),
+        ("The grant was 1\u00a0500\u00a0000 kronor in total.", "500 000 kronor in total"),
+        ("The grant for the school was 1 500 000 kronor.", "The grant for the school was 1 500"),
+    ],
+)
+def test_a_cut_number_is_altered(page, quote):
+    r = match_quote(page, quote)
+    assert r.status == "altered" and "cuts_number" in r.flags
+
+
+def test_a_whole_occurrence_wins_over_a_cut_one():
+    page = "First 1,500 people came. Later 500 people came home."
+    r = match_quote(page, "500 people came")
+    assert r.status == "exact" and r.start == page.rindex("500")
+
+
+def test_a_year_before_a_number_is_not_a_thousands_group():
+    assert match_quote("In 2024 500 people moved to town.", "500 people moved to town").found
+
+
+@pytest.mark.parametrize("page_form,quote_form", [("NFD", "NFC"), ("NFC", "NFD")])
+def test_nfd_and_nfc_match_with_original_offsets(page_form, quote_form):
+    sentence = "Ett café på Söder öppnade igen efter branden."
+    page = "Nyheter: " + unicodedata.normalize(page_form, sentence)
+    r = match_quote(page, unicodedata.normalize(quote_form, sentence))
+    assert r.status == "normalised"
+    assert page[r.start : r.end] == unicodedata.normalize(page_form, sentence)

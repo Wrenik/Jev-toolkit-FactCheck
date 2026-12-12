@@ -17,13 +17,14 @@ import json
 import re
 import socket
 import ssl
+import string
 import time
 import zlib
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import urljoin
+from urllib.parse import quote, quote_from_bytes, urljoin
 
 from . import pdftext
 from .htmltext import extract_text
@@ -123,7 +124,7 @@ class _HttpResponse:
         self.headers = {k.lower(): v for k, v in resp.getheaders()}
 
     def read(self, n: int) -> bytes:
-        return self._resp.read(n)
+        return self._resp.read1(n)  # returns what has arrived, so the deadline is checked often
 
     def close(self) -> None:
         self._conn.close()
@@ -149,7 +150,7 @@ def _request(target: Target, ip: str, timeout: float, *, system_store: bool) -> 
     host_header = target.host if target.port == default_port else f"{target.host}:{target.port}"
     conn.request(
         "GET",
-        target.path,
+        quote(target.path, safe=string.punctuation, errors="replace"),  # non-ASCII only; "%xx" is kept
         headers={
             "Host": host_header,
             "User-Agent": USER_AGENT,
@@ -192,8 +193,22 @@ def _decode(raw: bytes, content_type: str) -> str:
         return raw.decode("cp1252", errors="replace")
 
 
-def _read_body(resp: Response, limit: int) -> tuple[bytes | None, str]:
-    """(body, "") or (None, reason). Decompresses with the same cap, so a gzip bomb cannot expand past it."""
+def _location(value: str) -> str:
+    """A Location header as text. http.client decodes headers as Latin-1, but servers send raw UTF-8; bytes that
+    are not UTF-8 are percent-encoded as they are."""
+    try:
+        raw = value.encode("latin-1")
+    except UnicodeEncodeError:
+        return value
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return quote_from_bytes(raw, safe=string.punctuation + " ")
+
+
+def _read_body(resp: Response, limit: int, expired: Callable[[], bool] = lambda: False) -> tuple[bytes | None, str]:
+    """(body, "") or (None, reason). Decompresses with the same cap, so a gzip bomb cannot expand past it.
+    Raises TimeoutError when `expired` turns true between chunks (a server that trickles bytes)."""
     enc = resp.headers.get("content-encoding", "").lower().strip()
     raw = bytearray()
     decomp = None
@@ -205,6 +220,8 @@ def _read_body(resp: Response, limit: int) -> tuple[bytes | None, str]:
         return None, f"unsupported content-encoding {enc}"
     wire = 0
     while True:
+        if expired():
+            raise TimeoutError("total deadline passed")
         chunk = resp.read(65536)
         if not chunk:
             break
@@ -339,7 +356,7 @@ class Fetcher:
                             http_status=resp.status,
                             redirects=chain,
                         )
-                    current = urljoin(current, loc)
+                    current = urljoin(current, _location(loc))
                     chain.append(current)
                     continue
                 ctype_full = resp.headers.get("content-type", "").lower()
@@ -379,7 +396,7 @@ class Fetcher:
                         url, False, "too_large", f"Content-Length {declared}", current, 200, ctype, redirects=chain
                     )
                 try:
-                    body, why = _read_body(resp, self.max_bytes)
+                    body, why = _read_body(resp, self.max_bytes, lambda: self._clock() > deadline)
                 except TimeoutError:
                     return FetchResult(
                         url, False, "timeout", "while reading the body", current, 200, ctype, redirects=chain
